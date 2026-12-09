@@ -1,0 +1,20 @@
+lg-c1-hdmi-dts -- HDMI-input DTS 5.1 passthrough for rooted LG webOS 6 (C1) TVs
+
+Licensed under GPL-2.0-only (see LICENSE).
+
+No LG Electronics code, firmware, kernel images, or EDID blobs are included in
+this repository. The kernel module looks up symbols at load time via
+kallsyms_lookup_name, verifies every instruction word before patching, and
+restores all original instructions on unload. EDID patching is performed
+dynamically on the user's own TV from its live EDID.
+
+Acknowledgements:
+- LG webOS 6 (kernel 4.4.84) out-of-tree module ABI layout (struct module size,
+  init/exit offsets, kernel_param layout, and large-model / PC-relative literal
+  build flags) informed by Mokto/earc_route and josippapez/dts_restore_plus
+  (GPL-2.0-only), which in turn build on rorygallagher2024/glasshouse and
+  dakenf/lg-g5-dts.
+
+Not affiliated with, endorsed by, or supported by LG Electronics. Provided
+"AS IS", without warranty of any kind. It modifies kernel text at runtime; use
+at your own risk.
