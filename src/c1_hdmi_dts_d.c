@@ -90,37 +90,73 @@ static int output_is_bypass(void)
     return (arc_open && arc_conn && arc_byp) || (opt_open && opt_conn && opt_byp);
 }
 
-static int find_instance_by_id(const char *prefix, const char *want_id_line, char *out_name, size_t out_cap)
+static int instance_has_name(const char *dir_name, const char *want_prefix)
+{
+    char status_path[320];
+    char status_buf[512];
+    snprintf(status_path, sizeof(status_path), "/proc/aaudio/instances/%.64s/status", dir_name);
+    if (read_file_buf(status_path, status_buf, sizeof(status_buf)) < 0)
+        return 0;
+    char *save = NULL;
+    for (char *line = strtok_r(status_buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, "name=", 5) == 0)
+            return strncmp(line + 5, want_prefix, strlen(want_prefix)) == 0;
+    }
+    return 0;
+}
+
+static int find_instance_by_name(const char *want_prefix, char *out_name, size_t out_cap)
 {
     DIR *dir = opendir("/proc/aaudio/instances");
     if (!dir)
         return -1;
     struct dirent *ent;
-    char prop_path[320];
-    char prop_buf[512];
     int found = 0;
-    size_t plen = strlen(prefix);
     while ((ent = readdir(dir)) != NULL) {
         size_t nlen = strlen(ent->d_name);
-        if (nlen < plen || nlen >= out_cap || memcmp(ent->d_name, prefix, plen) != 0)
+        if (nlen == 0 || nlen >= out_cap)
             continue;
-        snprintf(prop_path, sizeof(prop_path), "/proc/aaudio/instances/%.64s/prop", ent->d_name);
-        if (read_file_buf(prop_path, prop_buf, sizeof(prop_buf)) < 0)
+        if (!instance_has_name(ent->d_name, want_prefix))
             continue;
-        char *save = NULL;
-        for (char *line = strtok_r(prop_buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-            if (strcmp(line, want_id_line) == 0) {
-                memcpy(out_name, ent->d_name, nlen + 1);
-                found = 1;
-                break;
-            }
-        }
-        if (found)
-            break;
+        memcpy(out_name, ent->d_name, nlen + 1);
+        found = 1;
+        break;
     }
     closedir(dir);
     return found ? 0 : -1;
 }
+
+/* The DSP instantiates whichever INCTRL renderer is free for the ES bypass
+ * graph, so the index (INCTRL_10, INCTRL_11, ...) and its legacy id change
+ * between boots and graph rebuilds. Start/unmute every INCTRL instance that
+ * currently exists instead of assuming one fixed id. */
+static int start_inctrl_instances(char *first_name, size_t first_cap, int *instances)
+{
+    DIR *dir = opendir("/proc/aaudio/instances");
+    if (!dir)
+        return -1;
+    struct dirent *ent;
+    int count = 0, started = 0;
+    while ((ent = readdir(dir)) != NULL) {
+        size_t nlen = strlen(ent->d_name);
+        if (nlen == 0)
+            continue;
+        if (!instance_has_name(ent->d_name, "INCTRL_"))
+            continue;
+        count++;
+        char cmd_path[320];
+        snprintf(cmd_path, sizeof(cmd_path), "/proc/aaudio/instances/%.64s/cmd", ent->d_name);
+        if (write_file_str(cmd_path, "0x10010000\n") == 0 &&
+            write_file_str(cmd_path, "0x53030004 0\n") == 0)
+            started++;
+        if (count == 1 && first_cap > 0)
+            snprintf(first_name, first_cap, "%.63s", ent->d_name);
+    }
+    closedir(dir);
+    *instances = count;
+    return started;
+}
+
 
 static void unmute_dts_bypass(void)
 {
@@ -128,30 +164,34 @@ static void unmute_dts_bypass(void)
         log_msg("skip: ARC/Optical not in BYPASS");
         return;
     }
-    usleep(30000);
+    char hdmi_name[64] = {0};
+    char inctrl_name[64] = {0};
+    char cmd_path[320];
+    char logbuf[256];
 
-    char hdmi_name[32] = {0};
-    char inctrl_name[32] = {0};
-    char cmd_path[128];
-    char logbuf[192];
+    /* The bypass graph takes a moment to appear after decoder_start_put. */
+    int got_hdmi = -1, got_inctrl = -1, inctrl_count = 0;
+    for (int attempt = 0; attempt < 40 && running; attempt++) {
+        if (got_hdmi != 0)
+            got_hdmi = find_instance_by_name("HDMI_IN_0", hdmi_name, sizeof(hdmi_name));
+        if (got_inctrl != 0)
+            got_inctrl = find_instance_by_name("INCTRL_", inctrl_name, sizeof(inctrl_name));
+        if (got_hdmi == 0 && got_inctrl == 0)
+            break;
+        usleep(50000);
+    }
 
-    int got_hdmi = find_instance_by_id("02", "id=(int)16", hdmi_name, sizeof(hdmi_name));
-    int got_inctrl = find_instance_by_id("03", "id=(int)91", inctrl_name, sizeof(inctrl_name));
-
-    int r1 = -1, r2 = -1, r3 = -1;
+    int r1 = -1, started = 0;
     if (got_hdmi == 0) {
         snprintf(cmd_path, sizeof(cmd_path), "/proc/aaudio/instances/%s/cmd", hdmi_name);
         r1 = write_file_str(cmd_path, "0x43040008 0 0\n");
     }
-    if (got_inctrl == 0) {
-        snprintf(cmd_path, sizeof(cmd_path), "/proc/aaudio/instances/%s/cmd", inctrl_name);
-        r2 = write_file_str(cmd_path, "0x10010000\n");
-        r3 = write_file_str(cmd_path, "0x53030004 0\n");
-    }
+    started = start_inctrl_instances(inctrl_name, sizeof(inctrl_name), &inctrl_count);
+
     snprintf(logbuf, sizeof(logbuf),
-             "armed DTS bypass: HDMI_IN_0=%s(rc=%d) INCTRL_10=%s(start=%d unmute=%d)",
+             "armed DTS bypass: HDMI_IN_0=%s(rc=%d) INCTRL=%s(found=%d started=%d)",
              got_hdmi == 0 ? hdmi_name : "none", r1,
-             got_inctrl == 0 ? inctrl_name : "none", r2, r3);
+             inctrl_count > 0 ? inctrl_name : "none", inctrl_count, started);
     log_msg(logbuf);
 }
 
