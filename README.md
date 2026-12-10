@@ -23,8 +23,8 @@ LG dropped DTS licensing on the 2020–2022 OLED lineup (CX, C1, C2). On the LG 
 Download the latest release tarball from [Releases](../../releases), unpack it, and run `install.sh` from your computer:
 
 ```sh
-tar -xzf lg-c1-hdmi-dts-v0.1.0.tar.gz
-cd lg-c1-hdmi-dts-v0.1.0
+tar -xzf lg-c1-hdmi-dts-v0.1.2.tar.gz
+cd lg-c1-hdmi-dts-v0.1.2
 
 # Install for HDMI 4 (default):
 ./install.sh root@<tv-ip>
@@ -53,6 +53,7 @@ Reverse-engineering the C1's `4.4.84-229` kernel and `audio_b0_dsp0.bin` firmwar
    - The stock HDMI EDID omits the DTS Short Audio Descriptor (SAD), so sources like the PS5 fall back to 2.0 PCM.
    - Even with DTS advertised in EDID, `decoder_hdmi_audiomode_get` reports `LX_HDMI_AUDIO_DTS` as codec `48` (`0x30`), which both userspace (`libelement-audio-decoder.so`'s `_checkValidCodec`) and kernel (`decoder_codec`) reject with *"Audio is not supported"*.
    - When the AC-3 bypass graph is built for an incoming DTS stream, `AUDIO_SetProtectMode(ren_es, 1)` sets `HDMI_IN_0`'s bypass-path data drop (`Data drop flag = 2`) and leaves `INCTRL_10` stopped/muted waiting for the Dolby decoder to decode a frame (which never happens for DTS).
+   - The kernel only calls `AUDIO_EnableLipsync()` on the Dolby decoder path, so the bypass renderer runs with `lipsync on/off = 0` and free-runs on a stale input buffer; audio then stays 150–500 ms behind the picture.
 
 `lg-c1-hdmi-dts` bridges all three gaps cleanly without shipping any LG files:
 
@@ -61,7 +62,7 @@ Reverse-engineering the C1's `4.4.84-229` kernel and `audio_b0_dsp0.bin` firmwar
 | `scripts/edid-dts.py` | Runs on the TV, backs up each chosen HDMI port's live EDID, and surgically appends a 3-byte DTS 5.1 48 kHz SAD (`3d 07 50`) to the CEA-861 Audio Data Block. |
 | `src/hpd64.c` | Sends the 64-bit V4L2 `RestartHPD` ioctl to `/dev/video12` so connected HDMI devices re-read the updated EDID without unplugging cables. |
 | `src/c1_hdmi_dts.c` | Fail-closed kernel module (`c1_hdmi_dts.ko`): verifies the exact original opcodes, then atomically patches the two `mov w19, #0x30` (DTS) sites in `decoder_hdmi_audiomode_get` to `mov w19, #0x10` (AC-3) so LG builds the `HDMI_IN_0 → port 0x108 → INCTRL_10 → OUTES_ARC` bypass graph. Restores original instructions on `enabled=0` or `rmmod`. |
-| `src/c1_hdmi_dts_d.c` | Zero-CPU `/dev/kmsg` daemon: wakes up when `decoder_config` (`LX_HDMI_AUDIO_DTS`) + `decoder_start_put` fire (play, resume, seek, rewind, chapter skip), verifies ARC/Optical is in `BYPASS`, clears `HDMI_IN_0` data drop (`0x43040008 0 0`), and starts + unmutes the ES renderer (`0x10010000`, `0x53030004 0`). The DSP picks whichever `INCTRL_*` instance is free, so the daemon discovers the live renderer by name instead of assuming a fixed id. |
+| `src/c1_hdmi_dts_d.c` | Zero-CPU `/dev/kmsg` daemon: wakes up when `decoder_config` (`LX_HDMI_AUDIO_DTS`) + `decoder_start_put` fire (play, resume, seek, rewind, chapter skip), verifies ARC/Optical is in `BYPASS`, clears `HDMI_IN_0` data drop (`0x43040008 0 0`), starts + unmutes the ES renderer (`0x10010000`, `0x53030004 0`) and enables its lip-sync engine (`0x52000004 1`, the command `AUDIO_EnableLipsync()` sends). The DSP picks whichever `INCTRL_*` instance is free, so the daemon discovers the live renderer by name instead of assuming a fixed id. |
 | `scripts/init.sh` | Boot hook + `soundOutput`/`soundOutputDigital` watcher: enables the DTS EDID & module only when Sound Out is ARC or Optical on **Pass Through**, automatically restoring the stock EDID when switching to TV speakers, Bluetooth, or headphones (so TV speakers still get normal 2.0 PCM). |
 
 ---
@@ -72,10 +73,11 @@ Reverse-engineering the C1's `4.4.84-229` kernel and `audio_b0_dsp0.bin` firmwar
 - **TV:** LG OLED55C1 (`webOS 6.5.3`, kernel `4.4.84-229.kcl4tv.6`)
 - **Source:** PlayStation 5 Pro playing 4K UHD Blu-ray with DTS:X-only audio (*The Mummy* trilogy)
 - **Receiver:** LG LHB645 5.1 over plain HDMI ARC (`[EARC] EArcOnOff=Off`, `ArcMode=BYPASS`)
-- **Result:** Real discrete **DTS 5.1** output over ARC, automatic recovery across rewinds, pauses, and chapter skips, 4K/24p/HDR & 4K120/VRR EDID intact.
+- **Result:** Real discrete **DTS 5.1** output over ARC, in sync with the picture, automatic recovery across rewinds, pauses, and chapter skips, 4K/24p/HDR & 4K120/VRR EDID intact.
 
 ### Limitations
 - **DTS 5.1 core only (not lossless DTS-HD MA / DTS:X):** The EDID intentionally advertises standard DTS 5.1 (48 kHz, up to 1.5 Mbps), which works over both plain HDMI ARC and Optical. For DTS:X / DTS-HD MA discs, players automatically send the embedded 5.1 DTS core.
+- **Lip-sync:** The daemon now turns on the ES renderer's lip-sync engine, which tracks the video base time. On the tested PS5 Pro + LHB645 chain A/V sync is correct; a small residual offset can still be visible on some content.
 - **No internal TV speaker DTS playback:** The C1 has no DTS decoder for its built-in speakers. When you switch Sound Out away from ARC/Optical Pass Through, the watcher automatically restores the stock EDID so your console/player decodes DTS to 2.0 PCM for TV speakers.
 - **Exact kernel build only:** `c1_hdmi_dts.ko` targets `4.4.84-229.kcl4tv.6` and refuses to load on any kernel whose instructions don't match.
 

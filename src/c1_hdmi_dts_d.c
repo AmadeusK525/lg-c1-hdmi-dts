@@ -2,9 +2,15 @@
 /* c1_hdmi_dts_d -- zero-CPU /dev/kmsg watcher for LG C1 HDMI-input DTS passthrough.
  *
  * Watches /dev/kmsg for HDMI DTS decoder_config + decoder_start_put events,
- * then immediately clears HDMI_IN_0's bypass-path data drop (0x43040008 0 0)
- * and starts + unmutes INCTRL_10 (0x10010000, 0x53030004 0) whenever HDMI ARC
- * or Optical is active in BYPASS (Pass Through) mode.
+ * then immediately clears HDMI_IN_0's bypass-path data drop (0x43040008 0 0),
+ * starts + unmutes the live INCTRL renderer (0x10010000, 0x53030004 0) and
+ * turns its lip-sync engine on (0x52000004 1) whenever HDMI ARC or Optical is
+ * active in BYPASS (Pass Through) mode.
+ *
+ * Without the lip-sync command the ES renderer free-runs on its input buffer,
+ * so the receiver plays ~150-500 ms behind the picture.  It only tracks the
+ * video base time after 0x52000004 1; the kernel normally issues that from
+ * AUDIO_EnableLipsync(), which the patched AC3 graph never reaches.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -128,8 +134,12 @@ static int find_instance_by_name(const char *want_prefix, char *out_name, size_t
 
 /* The DSP instantiates whichever INCTRL renderer is free for the ES bypass
  * graph, so the index (INCTRL_10, INCTRL_11, ...) and its legacy id change
- * between boots and graph rebuilds. Start/unmute every INCTRL instance that
- * currently exists instead of assuming one fixed id. */
+ * between boots and graph rebuilds. Start/unmute/enable lipsync on every
+ * INCTRL instance that currently exists instead of assuming one fixed id.
+ *
+ * 0x52000004 is what AUDIO_EnableLipsync() sends to a renderer.  With it off
+ * the renderer never pulls its buffer against the video base time, so the
+ * receiver stays behind the picture for the whole stream. */
 static int start_inctrl_instances(char *first_name, size_t first_cap, int *instances)
 {
     DIR *dir = opendir("/proc/aaudio/instances");
@@ -147,7 +157,8 @@ static int start_inctrl_instances(char *first_name, size_t first_cap, int *insta
         char cmd_path[320];
         snprintf(cmd_path, sizeof(cmd_path), "/proc/aaudio/instances/%.64s/cmd", ent->d_name);
         if (write_file_str(cmd_path, "0x10010000\n") == 0 &&
-            write_file_str(cmd_path, "0x53030004 0\n") == 0)
+            write_file_str(cmd_path, "0x53030004 0\n") == 0 &&
+            write_file_str(cmd_path, "0x52000004 1\n") == 0)
             started++;
         if (count == 1 && first_cap > 0)
             snprintf(first_name, first_cap, "%.63s", ent->d_name);
