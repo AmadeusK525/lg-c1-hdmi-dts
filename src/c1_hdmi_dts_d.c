@@ -11,6 +11,11 @@
  * so the receiver plays ~150-500 ms behind the picture.  It only tracks the
  * video base time after 0x52000004 1; the kernel normally issues that from
  * AUDIO_EnableLipsync(), which the patched AC3 graph never reaches.
+ *
+ * Order matters: send the lip-sync command while arming, before the renderer
+ * produces audio.  Enabling it on a renderer that has already free-run
+ * through a stream keeps the stale position and leaves audio a fixed
+ * ~100-150 ms late until the graph is rebuilt (input switch or reboot).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
